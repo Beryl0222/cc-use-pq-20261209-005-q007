@@ -3,6 +3,7 @@ import { checksum,id,list,note,object,order } from "./fields.js";
 import type { Intake } from "./input.js";
 import { request,sealCards } from "./cards.js";
 import { need } from "./wire.js";
+import type { PrintManifest } from "./printing.js";
 
 function escape(text:string){
   return text.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")
@@ -76,4 +77,27 @@ export function filterPrint(report:Intake,data:unknown,selection:unknown){
   const title=note(value.title,"title",100);
   const html=[cardHeading(title,find.locale),...boothSections(cards),"</body></html>",""].join("\n");
   return {printed:cards.length,html,digest:createHash("sha256").update(html).digest("hex"),seal:verified.seal};
+}
+
+/** 续办只允许重发已证实未输出的纸张，待清点纸张绝不生成可交付打印件。 */
+export function resumePrint(report:Intake,manifest:PrintManifest,papers:string[],titleText:string,
+  states:Record<string,string>){
+  const title=note(titleText,"title",100);
+  const wanted=new Set(papers);
+  need(wanted.size===papers.length,"paper",0,"续办纸张重复");
+  const pages=manifest.pages.filter(page=>wanted.has(page.paper));
+  need(pages.length===papers.length,"paper",0,"续办纸张不属于该清单");
+  for(const page of pages){
+    need(states[page.paper]==="blank","paper",0,
+      "只有已证实未输出的纸张才能续打，待清点纸张须人工清点");
+  }
+  const cards=pages.map(page=>{
+    const sample=report.ledger.get(page.source,page.booth,page.lot);
+    need(sample,"paper",0,"纸张对应的展签已不在台账中");
+    return {source:page.source,booth:page.booth,lot:page.lot,title:page.title,
+      origin:page.origin,grams:page.grams,proof:sample.proof};
+  });
+  const html=[cardHeading(title,manifest.request.locale),...boothSections(cards),"</body></html>",""].join("\n");
+  return {papers:pages.map(page=>page.paper),printed:cards.length,html,
+    digest:createHash("sha256").update(html).digest("hex"),manifest:manifest.seal,version:manifest.version};
 }

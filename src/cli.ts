@@ -7,10 +7,10 @@ import type { Receipt } from "./ledger.js";
 import { reconcile,survey,surveyChecks } from "./reconcile.js";
 import { Scope } from "./scope.js";
 import { write } from "./writer.js";
-import { need,IntakeError } from "./wire.js";
+import { need,IntakeError,Reader } from "./wire.js";
 
 import { plan,tour,density } from "./planning.js";
-import { printable,filterPrint,comparePrint } from "./labels.js";
+import { printable,filterPrint,comparePrint,resumePrint } from "./labels.js";
 import { comparison,difference,sessionCoverage } from "./decisions.js";
 import { closeReceiving,expected,receiving,verifyReceiving } from "./receiving.js";
 import { inspection,inspections } from "./inspection.js";
@@ -19,40 +19,58 @@ import { language } from "./fields.js";
 import { compareSources,selectProofs } from "./crosscheck.js";
 
 import { productGroups } from "./categories.js";
+import { buildManifest,readManifest,verifyManifest } from "./printing.js";
+import { PrintJob,processInbox } from "./job.js";
+import { readFile } from "node:fs/promises";
 
 const commands={
-  products:["request"],
-  "compare-sources":["other"],
-  dossier:["selection"],
-  tour:["tour"],
-  density:["date","locale","hall"],
-  changes:["comparison"],
-  sessions:["sessions"],
-  print:["layout","output"],
-  "print-check":["layout","manifest"],
-  "print-selected":["layout","selection","output"],
-  receiving:["expected"],
-  "close-receiving":["expected","output"],
-  "verify-receiving":["expected","proof"],
-  inspection:["appointments"],
-  inspect:["salvage"],
-  compare:["widths"],
-  encode:["entries","output"],
-  booth:["booth","date"],
-  review:["request"],
-  seal:["request","output"],
-  verify:["certificate"],
-  lot:["booth","source","lot"],
-  locate:["from","to"],
-  history:["booth","from","to"],
-  receipts:["source","status","after","limit"],
-  versions:["source","first","last"],
-  reconcile:["survey"],
+  products:["request","scope","file","chunk"],
+  "compare-sources":["other","scope","file","chunk"],
+  dossier:["selection","scope","file","chunk"],
+  tour:["tour","scope","file","chunk"],
+  density:["date","locale","hall","scope","file","chunk"],
+  changes:["comparison","scope","file","chunk"],
+  sessions:["sessions","scope","file","chunk"],
+  print:["layout","output","scope","file","chunk"],
+  "print-check":["layout","manifest","scope","file","chunk"],
+  "print-selected":["layout","selection","output","scope","file","chunk"],
+  "print-manifest":["layout","output","scope","file","chunk"],
+  "manifest-verify":["manifest","scope","file","chunk"],
+  "job-open":["manifest","job","at","output"],
+  "job-status":["job"],
+  "job-assign":["job","station","at","output"],
+  "job-replace":["job","station","at","output"],
+  "job-receipts":["job","inbox","output"],
+  "job-late":["job","inbox","output"],
+  "job-complete":["job","completion","output"],
+  "job-resume":["job","papers","title","output","scope","file","chunk"],
+  "job-deliver":["job","set","at","output"],
+  "job-audit":["job","paper"],
+  receiving:["expected","scope","file","chunk"],
+  "close-receiving":["expected","output","scope","file","chunk"],
+  "verify-receiving":["expected","proof","scope","file","chunk"],
+  inspection:["appointments","scope","file","chunk"],
+  inspect:["salvage","scope","file","chunk"],
+  compare:["widths","scope","file","chunk"],
+  encode:["entries","output","scope"],
+  booth:["booth","date","scope"],
+  review:["request","scope","file","chunk"],
+  seal:["request","output","scope","file","chunk"],
+  verify:["certificate","scope","file","chunk"],
+  lot:["booth","source","lot","scope","file","chunk"],
+  locate:["from","to","scope","file","chunk"],
+  history:["booth","from","to","scope","file","chunk"],
+  receipts:["source","status","after","limit","scope","file","chunk"],
+  versions:["source","first","last","scope","file","chunk"],
+  reconcile:["survey","scope","file","chunk"],
   shelves:["survey"],
 } as const;
 
 type Command=keyof typeof commands;
-const general=["file","scope","chunk"];
+const streamCommands=new Set<Command>(["products","compare-sources","dossier","tour","density","changes",
+  "sessions","print","print-check","print-selected","print-manifest","manifest-verify","job-resume",
+  "receiving","close-receiving","verify-receiving","inspection","inspect","review","seal","verify",
+  "lot","locate","history","receipts","versions","reconcile"]);
 
 class Options {
   private readonly fields=new Map<string,string>();
@@ -89,23 +107,116 @@ class Options {
 
 const pretty=(result:unknown)=>JSON.stringify(result,null,2)+"\n";
 
+async function loadJob(path:string){
+  return PrintJob.open(await configuration(path,8*1024*1024));
+}
+
+async function persist(job:PrintJob,path:string|undefined){
+  const snapshot=job.snapshot();
+  if(path) await save(path,pretty(snapshot));
+  return snapshot;
+}
+
+function paperList(value:string){
+  const papers=value.split(",").map(item=>item.trim()).filter(Boolean);
+  need(papers.length,"paper",0,"至少指定一张纸");
+  return papers;
+}
+
+async function inboxBytes(path:string){
+  const data=await readFile(path);
+  need(data.length<=8*1024*1024,"inbox",0,"回执文件超过容量");
+  return data;
+}
+
 function receiptStatus(value:string|undefined){
   if(value===undefined) return undefined;
   need(value==="accepted"||value==="abandoned"||value==="duplicate","status",0,"回执状态不合法");
   return value as Receipt["status"];
 }
 
+async function jobCommands(command:Command,opts:Options){
+  switch(command){
+    case "job-open":{
+      const manifest=readManifest(await configuration(opts.value("manifest"),8*1024*1024));
+      const job=PrintJob.create(opts.id("job"),manifest);
+      await persist(job,opts.value("output"));
+      return job.overview();
+    }
+    case "job-status": return (await loadJob(opts.value("job"))).overview();
+    case "job-assign":{
+      const job=await loadJob(opts.value("job"));
+      const overview=job.assign(opts.id("station"),day(opts.value("at")));
+      await persist(job,opts.value("output"));
+      return overview;
+    }
+    case "job-replace":{
+      const job=await loadJob(opts.value("job"));
+      const overview=job.replaceStation(opts.id("station"),day(opts.value("at")));
+      await persist(job,opts.value("output"));
+      return overview;
+    }
+    case "job-receipts":{
+      const job=await loadJob(opts.value("job"));
+      const result=processInbox(job,await inboxBytes(opts.value("inbox")));
+      await persist(job,opts.value("output"));
+      return {processed:result.accepted.length,overview:result.overview};
+    }
+    case "job-late":{
+      const job=await loadJob(opts.value("job"));
+      const reader=new Reader();
+      const rows:unknown[]=[];
+      const bytes=await inboxBytes(opts.value("inbox"));
+      reader.push(bytes,record=>rows.push(job.applyLateReceipt(record.value,record.body.from)));
+      reader.finish();
+      await persist(job,opts.value("output"));
+      return {processed:rows.length,accepted:rows,overview:job.overview()};
+    }
+    case "job-complete":{
+      const job=await loadJob(opts.value("job"));
+      const overview=job.complete(await configuration(opts.value("completion"),8*1024*1024));
+      await persist(job,opts.value("output"));
+      return overview;
+    }
+    case "job-resume":{
+      const job=await loadJob(opts.value("job"));
+      const papers=paperList(opts.value("papers"));
+      const view=job.overview();
+      const allowed=new Set(view.resume);
+      need(papers.every(paper=>allowed.has(paper)),"paper",0,"只有已证实未输出的纸张才能续打，待清点纸张须人工清点");
+      const scope=new Scope(await configuration(opts.value("scope")));
+      const report=await intake(opts.value("file"),scope,opts.number("chunk",1,1024*1024,8192),false);
+      const result=resumePrint(report,job.manifest,papers,opts.value("title"),view.papers);
+      if(opts.optional("output")) await save(opts.value("output"),result.html);
+      const {html,...receipt}=result;
+      return receipt;
+    }
+    case "job-deliver":{
+      const job=await loadJob(opts.value("job"));
+      const delivery=job.closeSet(opts.id("set"),day(opts.value("at")));
+      await persist(job,opts.value("output"));
+      return delivery;
+    }
+    case "job-audit":{
+      const job=await loadJob(opts.value("job"));
+      return job.audit(opts.value("paper"));
+    }
+  }
+  throw new IntakeError("command",0,"未知操作");
+}
+
 async function execute(command:Command,opts:Options){
   if(command==="shelves") return surveyChecks(survey(await configuration(opts.value("survey"),5*1024*1024)));
-  const scope=new Scope(await configuration(opts.value("scope")));
-  if(command==="booth") return scope.report(opts.id("booth"),day(opts.value("date")));
+  const makeScope=async()=>new Scope(await configuration(opts.value("scope")));
+  if(command==="booth") return (await makeScope()).report(opts.id("booth"),day(opts.value("date")));
   if(command==="encode"){
-    const output=write(await configuration(opts.value("entries"),12*1024*1024),scope);
+    const output=write(await configuration(opts.value("entries"),12*1024*1024),await makeScope());
     await save(opts.value("output"),output.bytes);
     return {bytes:output.bytes.length,receipts:output.receipts};
   }
-  const file=opts.value("file");
   if(command==="compare"){
+    const scope=await makeScope();
+    const file=opts.value("file");
     const widths=opts.value("widths","1,83,4096").split(",").map(value=>{
       need(/^[1-9][0-9]{0,6}$/.test(value),"width",0,"读取宽度无效");
       return count(Number(value),"width",1,1024*1024);
@@ -118,7 +229,11 @@ async function execute(command:Command,opts:Options){
     }
     return {same:results.every(row=>row.fingerprint===results[0].fingerprint),results};
   }
-  const report=await intake(file,scope,opts.number("chunk",1,1024*1024,8192),
+  if(!streamCommands.has(command)||command==="job-resume"){
+    return jobCommands(command,opts);
+  }
+  const scope=await makeScope();
+  const report=await intake(opts.value("file"),scope,opts.number("chunk",1,1024*1024,8192),
     command==="inspect"&&opts.boolean("salvage"));
   const ledger=report.ledger;
   switch(command){
@@ -139,6 +254,12 @@ async function execute(command:Command,opts:Options){
       return receipt;
     }
     case "print-check": return comparePrint(report,await configuration(opts.value("layout")),await configuration(opts.value("manifest")));
+    case "print-manifest":{
+      const manifest=buildManifest(report,await configuration(opts.value("layout")));
+      if(opts.optional("output")) await save(opts.value("output"),pretty(manifest));
+      return {seal:manifest.seal,version:manifest.version,pages:manifest.pages.length,sets:manifest.sets.length};
+    }
+    case "manifest-verify": return verifyManifest(report,await configuration(opts.value("manifest"),8*1024*1024));
     case "receiving":
     case "close-receiving":
     case "verify-receiving":{
@@ -154,7 +275,7 @@ async function execute(command:Command,opts:Options){
     case "dossier":{
       const query=selectProofs(report,await configuration(opts.value("selection")));
       const {proofs,...summary}=query;
-      const documents=await original(file,report,proofs);
+      const documents=await original(opts.value("file"),report,proofs);
       return {...summary,documents};
     }
     case "products": return productGroups(ledger,request(await configuration(opts.value("request"))));
@@ -171,7 +292,7 @@ async function execute(command:Command,opts:Options){
       const item=ledger.get(opts.id("source"),opts.id("booth"),opts.id("lot"));
       need(item,"lot",0,"未查到该机构的样品");
       const evidence=item.withdrawal?[item.proof,item.withdrawal.proof]:[item.proof];
-      return {item,documents:await original(file,report,evidence)};
+      return {item,documents:await original(opts.value("file"),report,evidence)};
     }
     case "history": return audit(ledger,opts.id("booth"),day(opts.value("from")),day(opts.value("to")));
     case "receipts": return page(ledger,opts.number("after",0,4000,0),opts.number("limit",1,200,20),
@@ -180,6 +301,7 @@ async function execute(command:Command,opts:Options){
       opts.number("first",1,1_000_000),opts.number("last",1,1_000_000));
     case "reconcile": return reconcile(ledger,survey(await configuration(opts.value("survey"),5*1024*1024)));
   }
+  throw new IntakeError("command",0,"未知操作");
 }
 
 try {
@@ -189,7 +311,7 @@ try {
   }else{
     need(Object.hasOwn(commands,command),"command",0,"未知操作");
     const action=command as Command;
-    process.stdout.write(pretty(await execute(action,new Options(args,[...general,...commands[action]]))));
+    process.stdout.write(pretty(await execute(action,new Options(args,commands[action]))));
   }
 }catch(error){
   const result=error instanceof IntakeError?{code:error.code,at:error.at,message:error.message}:
